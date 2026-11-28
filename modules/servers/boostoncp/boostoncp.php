@@ -1,7 +1,7 @@
 <?php
 /**
  * BoostonCP WHMCS Server Module
- * Version: 1.6.6 (Stable)
+ * Version: 1.6.7 (Stable)
  */
 
 if (!defined("WHMCS")) {
@@ -40,6 +40,7 @@ function boostoncp_ConfigOptions($params) {
                 if ($server) {
                     $params['serverip'] = $server->ipaddress;
                     $params['serverhostname'] = $server->hostname;
+                    $params['serverport'] = $server->port ?? '';
                     $params['serveraccesshash'] = $server->accesshash;
                     $params['serversecure'] = $server->secure;
                 }
@@ -75,64 +76,143 @@ function boostoncp_ConfigOptions($params) {
     );
 }
 
-function boostoncp_call_api($params, $action, $postData = array()) {
-    $host = $params['serverhostname'] ? $params['serverhostname'] : $params['serverip'];
-    $port = $params['serverport'] ? $params['serverport'] : '2087';
-    
-    // Parse custom port from hostname or IP if specified (e.g. 1.2.3.4:8087)
-    if (strpos($host, ':') !== false) {
-        $parts = explode(':', $host);
-        $host = $parts[0];
-        $port = $parts[1];
-    }
-    
-    // Auto-detect protocol: Respect the Secure checkbox setting
-    // Auto-detect protocol: Default to HTTPS (SSL) unless explicitly disabled, ensuring Simple Mode wizard works out of the box
-    $protocol = 'https';
-    if (isset($params['serversecure']) && ($params['serversecure'] === 'off' || $params['serversecure'] === false || $params['serversecure'] === 0 || $params['serversecure'] === '0')) {
-        $protocol = 'http';
-    }
-
-    $apiKey = trim($params['serveraccesshash']);
-
-    if (empty($apiKey)) return array('status' => 'error', 'message' => 'Missing API Key');
-
-    $url = "$protocol://$host:$port/api/whmcs.php?action=$action&api_key=" . urlencode($apiKey);
-    
+function boostoncp_execute_curl($url, $postData, $apiKey, $verifySsl) {
     $ch = curl_init();
     curl_setopt($ch, CURLOPT_URL, $url);
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    
-    // Safety check for IP based HTTPS to avoid SSL errors
-    if (filter_var($host, FILTER_VALIDATE_IP) && $protocol === 'https') {
+    curl_setopt($ch, CURLOPT_HEADER, true);
+    curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
+
+    if ($verifySsl) {
+        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
+    } else {
         curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
         curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
-    } else {
-        // Default to secure settings for hostname or HTTP connections
-        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2); // Verify hostname matching
     }
+
     curl_setopt($ch, CURLOPT_TIMEOUT, 30);
     curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 15);
     curl_setopt($ch, CURLOPT_USERAGENT, 'BoostonCP-API');
+    curl_setopt($ch, CURLOPT_HTTPHEADER, array(
+        'X-Booston-API-Key: ' . $apiKey,
+        'Accept: application/json',
+    ));
 
     if (!empty($postData)) {
         curl_setopt($ch, CURLOPT_POST, true);
         curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query($postData));
     }
 
-    $response = curl_exec($ch);
+    $rawResponse = curl_exec($ch);
+    $errno = curl_errno($ch);
     $error = curl_error($ch);
+    $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $headerSize = (int)curl_getinfo($ch, CURLINFO_HEADER_SIZE);
+    $redirectUrl = (string)curl_getinfo($ch, CURLINFO_REDIRECT_URL);
     curl_close($ch);
 
-    if ($error) return array('status' => 'error', 'message' => "CURL Error: $error");
-    $decoded = json_decode($response, true);
-    return is_array($decoded) ? $decoded : array('status' => 'error', 'message' => 'Invalid Response');
+    $headers = '';
+    $body = '';
+    if ($rawResponse !== false) {
+        $headers = substr($rawResponse, 0, $headerSize);
+        $body = substr($rawResponse, $headerSize);
+        if ($redirectUrl === '' && preg_match('/^Location:\s*(.+)$/im', $headers, $m)) {
+            $redirectUrl = trim($m[1]);
+        }
+    }
+
+    return array(
+        'errno' => $errno,
+        'error' => $error,
+        'http_code' => $httpCode,
+        'redirect_url' => $redirectUrl,
+        'body' => $body,
+    );
+}
+
+function boostoncp_call_api($params, $action, $postData = array()) {
+    $serverHost = trim((string)($params['serverhostname'] ?? ''));
+    $serverIp = trim((string)($params['serverip'] ?? ''));
+    $host = $serverHost !== '' ? $serverHost : $serverIp;
+    $port = !empty($params['serverport']) ? trim((string)$params['serverport']) : '2087';
+
+    // Parse custom port from hostname or IPv4:port if specified (e.g. 1.2.3.4:8087)
+    if (substr_count($host, ':') === 1) {
+        $parts = explode(':', $host);
+        $host = trim($parts[0]);
+        $port = trim($parts[1]);
+    }
+
+    $protocol = 'https';
+    if (isset($params['serversecure']) && ($params['serversecure'] === 'off' || $params['serversecure'] === false || $params['serversecure'] === 0 || $params['serversecure'] === '0')) {
+        // Panel ports 2087/2083/2085 strictly speak HTTPS in Nginx (HTTP triggers 497 -> 302 dropping POST)
+        if (!in_array((string)$port, array('2087', '2083', '2085'), true)) {
+            $protocol = 'http';
+        }
+    }
+
+    $apiKey = trim((string)($params['serveraccesshash'] ?? ''));
+    if ($host === '') return array('status' => 'error', 'message' => 'Missing Server Host/IP');
+    if ($apiKey === '') return array('status' => 'error', 'message' => 'Missing API Key');
+
+    $buildUrl = function ($proto, $targetHost, $targetPort) use ($action, $apiKey) {
+        return "$proto://$targetHost:$targetPort/api/whmcs.php?action=" . urlencode((string)$action) . "&api_key=" . urlencode($apiKey);
+    };
+
+    $url = $buildUrl($protocol, $host, $port);
+    $verifySsl = ($protocol === 'https') && !filter_var($host, FILTER_VALIDATE_IP);
+    $res = boostoncp_execute_curl($url, $postData, $apiKey, $verifySsl);
+
+    // Follow 301/302/307/308 redirects (e.g. HTTP -> HTTPS 497) while preserving POST method/body
+    if ($res['errno'] === 0 && $res['http_code'] >= 300 && $res['http_code'] < 400 && $res['redirect_url'] !== '') {
+        $redirHost = (string)parse_url($res['redirect_url'], PHP_URL_HOST);
+        $redirVerify = (strpos($res['redirect_url'], 'https://') === 0) && $redirHost !== '' && !filter_var($redirHost, FILTER_VALIDATE_IP);
+        $url = $res['redirect_url'];
+        $res = boostoncp_execute_curl($url, $postData, $apiKey, $redirVerify);
+        if ($res['errno'] !== 0 && $redirVerify && in_array($res['errno'], array(35, 51, 58, 60, 77, 83), true)) {
+            $res = boostoncp_execute_curl($url, $postData, $apiKey, false);
+        }
+    }
+
+    // Fallback when hostname has a self-signed / IP-bound SSL cert on panel port 2087
+    if ($res['errno'] !== 0 && $verifySsl && in_array($res['errno'], array(35, 51, 58, 60, 77, 83), true)) {
+        $res = boostoncp_execute_curl($url, $postData, $apiKey, false);
+    }
+
+    // Fallback to server IP if auto-filled hostname fails DNS resolution
+    if ($res['errno'] === 6 && $serverIp !== '' && $host !== $serverIp) {
+        $url = $buildUrl('https', $serverIp, $port);
+        $res = boostoncp_execute_curl($url, $postData, $apiKey, false);
+    }
+
+    $decoded = ($res['errno'] === 0) ? json_decode($res['body'], true) : null;
+
+    if (function_exists('logModuleCall')) {
+        $maskedUrl = preg_replace('/(api_key=)[^&]+/', '$1***', $url);
+        logModuleCall(
+            'boostoncp',
+            (string)$action,
+            array('url' => $maskedUrl, 'post' => $postData),
+            $res['error'] ? ('CURL(' . $res['errno'] . '): ' . $res['error']) : $res['body'],
+            $decoded,
+            array($apiKey)
+        );
+    }
+
+    if ($res['errno'] !== 0) {
+        return array('status' => 'error', 'message' => 'CURL Error: ' . $res['error']);
+    }
+    if (is_array($decoded)) {
+        return $decoded;
+    }
+
+    return array('status' => 'error', 'message' => 'Invalid Response (HTTP ' . $res['http_code'] . ')');
 }
 
 function boostoncp_TestConnection($params) {
     $result = boostoncp_call_api($params, 'test');
-    if ($result['status'] === 'success') {
+    if (isset($result['status']) && $result['status'] === 'success') {
         $msg = "CONNECTION SUCCESSFUL!\n";
         $msg .= "HOSTNAME: " . ($result['hostname'] ?? '') . "\n";
         
@@ -173,28 +253,80 @@ function boostoncp_TestConnection($params) {
             'ns2ip' => $ns2ip,
         );
     }
-    return array('error' => $result['message']);
+    return array('error' => $result['message'] ?? 'Connection failed');
+}
+
+function boostoncp_sync_empty_username($params, $result) {
+    if (empty($params['username']) && !empty($result['username']) && !empty($params['serviceid'])) {
+        try {
+            Capsule::table('tblhosting')
+                ->where('id', (int)$params['serviceid'])
+                ->where(function ($q) {
+                    $q->whereNull('username')->orWhere('username', '');
+                })
+                ->update(array('username' => $result['username']));
+        } catch (\Exception $e) {}
+    }
 }
 
 function boostoncp_CreateAccount($params) {
-    $postData = array('username' => $params['username'], 'password' => $params['password'], 'email' => $params['clientsdetails']['email'], 'domain' => $params['domain'], 'package_id' => $params['configoption1']);
+    $postData = array(
+        'username' => trim((string)($params['username'] ?? '')),
+        'password' => $params['password'] ?? '',
+        'email' => $params['clientsdetails']['email'] ?? '',
+        'domain' => trim((string)($params['domain'] ?? '')),
+        'package_id' => $params['configoption1'] ?? '',
+    );
     $result = boostoncp_call_api($params, 'create', $postData);
-    return ($result['status'] === 'success') ? 'success' : $result['message'];
+    return (isset($result['status']) && $result['status'] === 'success') ? 'success' : ($result['message'] ?? 'Unknown API error');
 }
 
 function boostoncp_SuspendAccount($params) {
-    $result = boostoncp_call_api($params, 'suspend', array('username' => $params['username']));
-    return ($result['status'] === 'success') ? 'success' : $result['message'];
+    $postData = array(
+        'username' => trim((string)($params['username'] ?? '')),
+        'domain' => trim((string)($params['domain'] ?? '')),
+    );
+    if (!empty($params['suspendreason'])) {
+        $postData['reason'] = (string)$params['suspendreason'];
+    }
+    $result = boostoncp_call_api($params, 'suspend', $postData);
+    if (isset($result['status']) && $result['status'] === 'success') {
+        boostoncp_sync_empty_username($params, $result);
+        return 'success';
+    }
+    return $result['message'] ?? 'Unknown API error during suspension';
 }
 
 function boostoncp_UnsuspendAccount($params) {
-    $result = boostoncp_call_api($params, 'unsuspend', array('username' => $params['username']));
-    return ($result['status'] === 'success') ? 'success' : $result['message'];
+    $postData = array(
+        'username' => trim((string)($params['username'] ?? '')),
+        'domain' => trim((string)($params['domain'] ?? '')),
+    );
+    $result = boostoncp_call_api($params, 'unsuspend', $postData);
+    if (isset($result['status']) && $result['status'] === 'success') {
+        boostoncp_sync_empty_username($params, $result);
+        return 'success';
+    }
+    return $result['message'] ?? 'Unknown API error during unsuspension';
 }
 
 function boostoncp_TerminateAccount($params) {
-    $result = boostoncp_call_api($params, 'terminate', array('username' => $params['username']));
-    return ($result['status'] === 'success') ? 'success' : $result['message'];
+    $postData = array(
+        'username' => trim((string)($params['username'] ?? '')),
+        'domain' => trim((string)($params['domain'] ?? '')),
+    );
+    $result = boostoncp_call_api($params, 'terminate', $postData);
+    return (isset($result['status']) && $result['status'] === 'success') ? 'success' : ($result['message'] ?? 'Unknown API error');
+}
+
+function boostoncp_ChangePackage($params) {
+    $postData = array(
+        'username' => trim((string)($params['username'] ?? '')),
+        'domain' => trim((string)($params['domain'] ?? '')),
+        'package_id' => $params['configoption1'] ?? '',
+    );
+    $result = boostoncp_call_api($params, 'change_package', $postData);
+    return (isset($result['status']) && $result['status'] === 'success') ? 'success' : ($result['message'] ?? 'Unknown API error');
 }
 
 function boostoncp_AdminCustomButtonArray() {
@@ -202,16 +334,21 @@ function boostoncp_AdminCustomButtonArray() {
 }
 
 function boostoncp_ResyncResources($params) {
-    $result = boostoncp_call_api($params, 'resync', array('username' => $params['username']));
-    return ($result['status'] === 'success') ? 'success' : $result['message'];
+    $postData = array(
+        'username' => trim((string)($params['username'] ?? '')),
+        'domain' => trim((string)($params['domain'] ?? '')),
+    );
+    $result = boostoncp_call_api($params, 'resync', $postData);
+    return (isset($result['status']) && $result['status'] === 'success') ? 'success' : ($result['message'] ?? 'Unknown API error');
 }
 
 function boostoncp_ClientArea($params) {
     try {
-        $result = boostoncp_call_api($params, 'user_login', array('username' => $params['username']));
-        $loginUrl = ($result['status'] === 'success') ? $result['login_url'] : '#';
+        $result = boostoncp_call_api($params, 'user_login', array('username' => trim((string)($params['username'] ?? ''))));
+        $isSuccess = (isset($result['status']) && $result['status'] === 'success');
+        $loginUrl = ($isSuccess && !empty($result['login_url'])) ? $result['login_url'] : '#';
         $template = !empty($params['configoption2']) ? $params['configoption2'] : 'premium_blue_design';
-        return array('templatefile' => $template, 'vars' => array('login_url' => $loginUrl, 'api_error' => ($result['status'] !== 'success' ? $result['message'] : ''), 'domain' => $params['domain'], 'serverip' => $params['serverip']));
+        return array('templatefile' => $template, 'vars' => array('login_url' => $loginUrl, 'api_error' => (!$isSuccess ? ($result['message'] ?? 'API connection failed') : ''), 'domain' => $params['domain'] ?? '', 'serverip' => $params['serverip'] ?? ''));
     } catch (\Exception $e) { return ""; } // phpcs:ignore Generic.CodeAnalysis.EmptyStatement.DetectedDuringDeprecationAnalysis
 }
 
