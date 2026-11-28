@@ -16,7 +16,7 @@ $service = Capsule::table('tblhosting')
     ->join('tblproducts', 'tblhosting.packageid', '=', 'tblproducts.id')
     ->join('tblservers', 'tblhosting.server', '=', 'tblservers.id')
     ->where('tblhosting.id', $id)
-    ->select('tblhosting.userid', 'tblhosting.username', 'tblservers.ipaddress', 'tblservers.hostname', 'tblservers.accesshash', 'tblservers.secure', 'tblservers.port')
+    ->select('tblhosting.userid', 'tblhosting.username', 'tblhosting.domain', 'tblservers.ipaddress', 'tblservers.hostname', 'tblservers.accesshash', 'tblservers.secure', 'tblservers.port')
     ->first();
 
 if (!$service) die("Service not found.");
@@ -38,41 +38,35 @@ if ($type === 'admin') {
     }
 }
 
-// Prepare API Call
-$host = $service->hostname ? $service->hostname : $service->ipaddress;
-$port = $service->port ? $service->port : '2087';
-
-if (strpos($host, ':') !== false) {
-    $parts = explode(':', $host);
-    $host = $parts[0];
-    $port = $parts[1];
+if (!function_exists('boostoncp_call_api')) {
+    require_once __DIR__ . '/boostoncp.php';
 }
 
-$protocol = $service->secure ? 'https' : 'http';
-$apiKey = trim($service->accesshash);
+$params = [
+    'serviceid' => $id,
+    'username' => trim((string)($service->username ?? '')),
+    'domain' => trim((string)($service->domain ?? '')),
+    'serverip' => trim((string)($service->ipaddress ?? '')),
+    'serverhostname' => trim((string)($service->hostname ?? '')),
+    'serverport' => trim((string)($service->port ?? '')),
+    'serveraccesshash' => trim((string)($service->accesshash ?? '')),
+    'serversecure' => $service->secure ?? '',
+];
 
-// Select Action based on type
 $action = ($type === 'admin') ? 'admin_login' : 'user_login';
+$postData = ($action === 'user_login')
+    ? ['username' => $params['username'], 'domain' => $params['domain']]
+    : [];
 
-$url = "$protocol://$host:$port/api/whmcs.php?action=$action&api_key=" . urlencode($apiKey);
-
-$ch = curl_init();
-curl_setopt($ch, CURLOPT_URL, $url);
-curl_setopt($ch, CURLOPT_POST, true);
-curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query(['username' => $service->username]));
-curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
-curl_setopt($ch, CURLOPT_TIMEOUT, 15);
-
-$response = curl_exec($ch);
-$data = json_decode($response, true);
-curl_close($ch);
+$data = boostoncp_call_api($params, $action, $postData);
 
 if (isset($data['status']) && $data['status'] === 'success' && !empty($data['login_url'])) {
+    if ($action === 'user_login') {
+        boostoncp_sync_empty_username($params, $data);
+    }
     header("Location: " . $data['login_url']);
     exit;
-} else {
-    echo "Login Error: " . ($data['message'] ?? 'Unable to connect to BoostonCP API.');
 }
+
+echo "Login Error: " . htmlspecialchars((string)($data['message'] ?? 'Unable to connect to BoostonCP API.'), ENT_QUOTES, 'UTF-8');
 ?>

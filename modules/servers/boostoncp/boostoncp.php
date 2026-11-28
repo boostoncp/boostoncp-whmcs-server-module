@@ -1,7 +1,7 @@
 <?php
 /**
  * BoostonCP WHMCS Server Module
- * Version: 1.6.7 (Stable)
+ * Version: 1.6.8 (Stable)
  */
 
 if (!defined("WHMCS")) {
@@ -344,9 +344,16 @@ function boostoncp_ResyncResources($params) {
 
 function boostoncp_ClientArea($params) {
     try {
-        $result = boostoncp_call_api($params, 'user_login', array('username' => trim((string)($params['username'] ?? ''))));
-        $isSuccess = (isset($result['status']) && $result['status'] === 'success');
-        $loginUrl = ($isSuccess && !empty($result['login_url'])) ? $result['login_url'] : '#';
+        $postData = array(
+            'username' => trim((string)($params['username'] ?? '')),
+            'domain' => trim((string)($params['domain'] ?? '')),
+        );
+        $result = boostoncp_call_api($params, 'user_login', $postData);
+        $isSuccess = (isset($result['status']) && $result['status'] === 'success' && !empty($result['login_url']));
+        if ($isSuccess) {
+            boostoncp_sync_empty_username($params, $result);
+        }
+        $loginUrl = $isSuccess ? $result['login_url'] : '#';
         $template = !empty($params['configoption2']) ? $params['configoption2'] : 'premium_blue_design';
         return array('templatefile' => $template, 'vars' => array('login_url' => $loginUrl, 'api_error' => (!$isSuccess ? ($result['message'] ?? 'API connection failed') : ''), 'domain' => $params['domain'] ?? '', 'serverip' => $params['serverip'] ?? ''));
     } catch (\Exception $e) { return ""; } // phpcs:ignore Generic.CodeAnalysis.EmptyStatement.DetectedDuringDeprecationAnalysis
@@ -358,16 +365,16 @@ function boostoncp_AdminLink($params) {
         return '<a href="'.$result['login_url'].'" target="_blank" class="btn btn-default">Log in to BoostonCP</a>';
     } else {
         // Fallback to direct link if API fails
-        $host = $params['serverhostname'] ? $params['serverhostname'] : $params['serverip'];
-        $port = $params['serverport'] ? $params['serverport'] : '2087';
-        
-        if (strpos($host, ':') !== false) {
+        $host = trim((string)($params['serverhostname'] ? $params['serverhostname'] : $params['serverip']));
+        $port = !empty($params['serverport']) ? trim((string)$params['serverport']) : '2087';
+
+        if (substr_count($host, ':') === 1) {
             $parts = explode(':', $host);
-            $host = $parts[0];
-            $port = $parts[1];
+            $host = trim($parts[0]);
+            $port = trim($parts[1]);
         }
-        
-        $protocol = $params['serversecure'] ? 'https' : 'http';
+
+        $protocol = ($params['serversecure'] || in_array((string)$port, array('2087', '2083', '2085'), true)) ? 'https' : 'http';
         return '<a href="'.$protocol.'://'.$host.':'.$port.'/" target="_blank" class="btn btn-default">Log in to BoostonCP (Manual)</a>';
     }
 }
@@ -410,15 +417,37 @@ function boostoncp_AdminServicesTabFields($params) {
 }
 
 function boostoncp_ServiceSingleSignOn($params) {
-    if (empty($params['username'])) {
+    $username = trim((string)($params['username'] ?? ''));
+    $domain = trim((string)($params['domain'] ?? ''));
+    if ($username === '' && $domain === '') {
         return array(
             'success' => false,
-            'errorMsg' => 'Username is missing. Cannot generate login URL.',
+            'errorMsg' => 'Username and domain are missing. Cannot generate login URL.',
         );
     }
-    
+
     // API call to generate a one-time login token for the specific user
-    $result = boostoncp_call_api($params, 'user_login', array('username' => $params['username']));
+    $result = boostoncp_call_api($params, 'user_login', array(
+        'username' => $username,
+        'domain' => $domain,
+    ));
+
+    if (isset($result['status']) && $result['status'] === 'success' && !empty($result['login_url'])) {
+        boostoncp_sync_empty_username($params, $result);
+        return array(
+            'success' => true,
+            'redirectTo' => $result['login_url'],
+        );
+    }
+
+    return array(
+        'success' => false,
+        'errorMsg' => $result['message'] ?? 'Failed to generate single sign-on URL from API.',
+    );
+}
+
+function boostoncp_AdminSingleSignOn($params) {
+    $result = boostoncp_call_api($params, 'admin_login');
 
     if (isset($result['status']) && $result['status'] === 'success' && !empty($result['login_url'])) {
         return array(
@@ -429,7 +458,7 @@ function boostoncp_ServiceSingleSignOn($params) {
 
     return array(
         'success' => false,
-        'errorMsg' => $result['message'] ?? 'Failed to generate single sign-on URL from API.',
+        'errorMsg' => $result['message'] ?? 'Failed to generate admin single sign-on URL from API.',
     );
 }
 
