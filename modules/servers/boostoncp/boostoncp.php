@@ -1,7 +1,7 @@
 <?php
 /**
  * BoostonCP WHMCS Server Module
- * Version: 1.7.0 (Stable)
+ * Version: 1.7.1 (Stable)
  */
 
 if (!defined("WHMCS")) {
@@ -83,12 +83,16 @@ function boostoncp_ConfigOptions($params) {
     );
 }
 
-function boostoncp_execute_curl($url, $postData, $apiKey, $verifySsl) {
+function boostoncp_execute_curl($url, $postData, $apiKey, $verifySsl, $ipResolve = null) {
     $ch = curl_init();
     curl_setopt($ch, CURLOPT_URL, $url);
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
     curl_setopt($ch, CURLOPT_HEADER, true);
     curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
+
+    if ($ipResolve !== null) {
+        curl_setopt($ch, CURLOPT_IPRESOLVE, $ipResolve);
+    }
 
     if ($verifySsl) {
         curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
@@ -99,7 +103,7 @@ function boostoncp_execute_curl($url, $postData, $apiKey, $verifySsl) {
     }
 
     curl_setopt($ch, CURLOPT_TIMEOUT, 30);
-    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 15);
+    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
     curl_setopt($ch, CURLOPT_USERAGENT, 'BoostonCP-API');
     curl_setopt($ch, CURLOPT_HTTPHEADER, array(
         'X-Booston-API-Key: ' . $apiKey,
@@ -187,10 +191,24 @@ function boostoncp_call_api($params, $action, $postData = array()) {
         $res = boostoncp_execute_curl($url, $postData, $apiKey, false);
     }
 
-    // Fallback to server IP if auto-filled hostname fails DNS resolution
-    if ($res['errno'] === 6 && $serverIp !== '' && $host !== $serverIp) {
-        $url = $buildUrl('https', $serverIp, $port);
-        $res = boostoncp_execute_curl($url, $postData, $apiKey, false);
+    // Fallback forcing IPv4 when hostname fails over IPv6 / dual-stack route (timeout or connect error)
+    $ipResolveV4 = defined('CURL_IPRESOLVE_V4') ? CURL_IPRESOLVE_V4 : null;
+    if ($res['errno'] !== 0 && !filter_var($host, FILTER_VALIDATE_IP) && $ipResolveV4 !== null && in_array($res['errno'], array(6, 7, 28, 35), true)) {
+        $resV4 = boostoncp_execute_curl($url, $postData, $apiKey, $verifySsl, $ipResolveV4);
+        if ($resV4['errno'] !== 0 && $verifySsl && in_array($resV4['errno'], array(35, 51, 58, 60, 77, 83), true)) {
+            $resV4 = boostoncp_execute_curl($url, $postData, $apiKey, false, $ipResolveV4);
+        }
+        if ($resV4['errno'] === 0) {
+            $res = $resV4;
+        }
+    }
+
+    // Fallback to direct configured Server IP if hostname fails DNS resolution, connect, or times out
+    if (in_array($res['errno'], array(6, 7, 28), true) && $serverIp !== '' && $host !== $serverIp) {
+        $ipTarget = (strpos($serverIp, ':') !== false && strpos($serverIp, '[') === false) ? '[' . $serverIp . ']' : $serverIp;
+        $url = $buildUrl($protocol, $ipTarget, $port);
+        $directIpResolve = (filter_var($serverIp, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) && $ipResolveV4 !== null) ? $ipResolveV4 : null;
+        $res = boostoncp_execute_curl($url, $postData, $apiKey, false, $directIpResolve);
     }
 
     $decoded = ($res['errno'] === 0) ? json_decode($res['body'], true) : null;
