@@ -1,7 +1,7 @@
 <?php
 /**
  * BoostonCP WHMCS Server Module
- * Version: 1.6.8 (Stable)
+ * Version: 1.7.0 (Stable)
  */
 
 if (!defined("WHMCS")) {
@@ -15,9 +15,16 @@ function boostoncp_MetaData() {
         'DisplayName' => 'BoostonCP',
         'APIVersion' => '1.1',
         'RequiresServer' => true,
+        'DefaultNonSSLPort' => '2086',
+        'DefaultSSLPort' => '2087',
         'ServiceSingleSignOn' => true,
         'AdminSingleSignOn' => true,
+        'ServiceSingleSignOnLabel' => 'Login to BoostonCP',
+        'AdminSingleSignOnLabel' => 'Login to BoostonCP Admin',
         'ListAccountsSupported' => true,
+        'ListAccountsUniqueIdentifierDisplayName' => 'Domain',
+        'ListAccountsUniqueIdentifierField' => 'domain',
+        'ListAccountsProductField' => 'configoption1',
     );
 }
 
@@ -330,7 +337,10 @@ function boostoncp_ChangePackage($params) {
 }
 
 function boostoncp_AdminCustomButtonArray() {
-    return array("Re-sync Resources" => "ResyncResources", "Manual Sync Accounts" => "ListAccounts");
+    return array(
+        "Re-sync Resources" => "ResyncResources",
+        "Sync Usage & Status" => "SyncUsage",
+    );
 }
 
 function boostoncp_ResyncResources($params) {
@@ -379,39 +389,302 @@ function boostoncp_AdminLink($params) {
     }
 }
 
+function boostoncp_resolve_sync_product($acc, $whmcsProducts) {
+    $pkgId = trim((string)($acc['package_id'] ?? ($acc['package'] ?? '')));
+    $pkgName = trim((string)($acc['package_name'] ?? ($acc['product'] ?? '')));
+
+    if (is_array($whmcsProducts) && !empty($whmcsProducts)) {
+        if ($pkgId !== '') {
+            foreach ($whmcsProducts as $prod) {
+                if (trim((string)$prod->configoption1) === $pkgId) {
+                    return $pkgId;
+                }
+            }
+        }
+        if ($pkgName !== '') {
+            foreach ($whmcsProducts as $prod) {
+                $opt = trim((string)$prod->configoption1);
+                if ($opt !== '' && strcasecmp($opt, $pkgName) === 0) {
+                    return $opt;
+                }
+            }
+        }
+    }
+
+    if ($pkgId !== '') {
+        return $pkgId;
+    }
+    return $pkgName;
+}
+
+function boostoncp_SyncUsage($params) {
+    $result = boostoncp_call_api($params, 'list_users');
+    if (!is_array($result) || ($result['status'] ?? '') !== 'success' || !isset($result['accounts']) || !is_array($result['accounts'])) {
+        return is_array($result) && !empty($result['message'])
+            ? $result['message']
+            : 'Failed to retrieve usage data from BoostonCP server.';
+    }
+
+    $targetUser = strtolower(trim((string)($params['username'] ?? '')));
+    $targetDomain = strtolower(trim((string)($params['domain'] ?? '')));
+    $serviceId = (int)($params['serviceid'] ?? 0);
+    if ($serviceId <= 0) {
+        return 'Missing WHMCS service ID.';
+    }
+
+    $matched = null;
+    foreach ($result['accounts'] as $acc) {
+        $u = strtolower(trim((string)($acc['username'] ?? '')));
+        $d = strtolower(trim((string)($acc['domain'] ?? '')));
+        if (($targetUser !== '' && $u === $targetUser) || ($targetDomain !== '' && $d === $targetDomain)) {
+            $matched = $acc;
+            break;
+        }
+    }
+
+    if (!$matched) {
+        return 'Matching BoostonCP account not found on server.';
+    }
+
+    try {
+        $update = array(
+            'diskusage' => isset($matched['disk_used_mb']) ? (int)round((float)$matched['disk_used_mb']) : 0,
+            'disklimit' => (isset($matched['disk_limit_mb']) && (int)$matched['disk_limit_mb'] > 0) ? (int)$matched['disk_limit_mb'] : 0,
+            'bwusage' => isset($matched['bandwidth_used_mb']) ? (int)round((float)$matched['bandwidth_used_mb']) : 0,
+            'bwlimit' => (isset($matched['bandwidth_limit_mb']) && (int)$matched['bandwidth_limit_mb'] > 0) ? (int)$matched['bandwidth_limit_mb'] : 0,
+            'lastupdate' => Capsule::raw('now()'),
+        );
+        if ($targetUser === '' && !empty($matched['username'])) {
+            $update['username'] = trim((string)$matched['username']);
+        }
+        Capsule::table('tblhosting')->where('id', $serviceId)->update($update);
+        return 'success';
+    } catch (\Throwable $e) {
+        return 'Database Update Error: ' . $e->getMessage();
+    }
+}
+
 function boostoncp_UsageUpdate($params) {
+    $serverId = (int)($params['serverid'] ?? 0);
+    $result = boostoncp_call_api($params, 'list_users');
+    if (!is_array($result) || ($result['status'] ?? '') !== 'success' || !isset($result['accounts']) || !is_array($result['accounts'])) {
+        $err = is_array($result) && !empty($result['message'])
+            ? $result['message']
+            : 'Unable to retrieve account usage from BoostonCP.';
+        if (function_exists('logModuleCall')) {
+            logModuleCall('boostoncp', 'UsageUpdate', $params, $result);
+        }
+        return $err;
+    }
+
+    if ($serverId <= 0) {
+        return 'success';
+    }
+
+    foreach ($result['accounts'] as $acc) {
+        $username = trim((string)($acc['username'] ?? ''));
+        $domain = trim((string)($acc['domain'] ?? ''));
+        if ($username === '' && $domain === '') {
+            continue;
+        }
+
+        $usagePayload = array(
+            'diskusage' => isset($acc['disk_used_mb']) ? (int)round((float)$acc['disk_used_mb']) : 0,
+            'disklimit' => (isset($acc['disk_limit_mb']) && (int)$acc['disk_limit_mb'] > 0) ? (int)$acc['disk_limit_mb'] : 0,
+            'bwusage' => isset($acc['bandwidth_used_mb']) ? (int)round((float)$acc['bandwidth_used_mb']) : 0,
+            'bwlimit' => (isset($acc['bandwidth_limit_mb']) && (int)$acc['bandwidth_limit_mb'] > 0) ? (int)$acc['bandwidth_limit_mb'] : 0,
+            'lastupdate' => Capsule::raw('now()'),
+        );
+
+        try {
+            $updated = 0;
+            if ($username !== '') {
+                $updated = Capsule::table('tblhosting')
+                    ->where('server', $serverId)
+                    ->where('username', $username)
+                    ->update($usagePayload);
+            }
+            if ($updated === 0 && $domain !== '') {
+                Capsule::table('tblhosting')
+                    ->where('server', $serverId)
+                    ->where('domain', $domain)
+                    ->update($usagePayload);
+            }
+        } catch (\Throwable $e) {
+            if (function_exists('logModuleCall')) {
+                logModuleCall('boostoncp', 'UsageUpdateRowError', array('server' => $serverId, 'username' => $username, 'domain' => $domain), $e->getMessage());
+            }
+        }
+    }
+
+    return 'success';
+}
+
+function boostoncp_GetRemoteMetaData($params) {
     $result = boostoncp_call_api($params, 'get_stats');
-    if (isset($result['status']) && $result['status'] === 'success') {
-        // WHMCS expects an array where keys match the server's metrics
+    if (!is_array($result) || ($result['status'] ?? '') !== 'success') {
+        $err = is_array($result) && !empty($result['message'])
+            ? $result['message']
+            : 'Unable to fetch BoostonCP server metadata.';
+        if (function_exists('logModuleCall')) {
+            logModuleCall('boostoncp', 'GetRemoteMetaData', $params, $result);
+        }
         return array(
-            'accounts' => (int)$result['total_accounts'],
+            'success' => false,
+            'error' => $err,
         );
     }
-    return false;
+
+    $load = isset($result['load_avg']) && is_array($result['load_avg']) ? $result['load_avg'] : array();
+    return array(
+        'accounts' => (int)($result['total_accounts'] ?? 0),
+        'active_accounts' => (int)($result['active_accounts'] ?? 0),
+        'suspended_accounts' => (int)($result['suspended_accounts'] ?? 0),
+        'panel_version' => trim((string)($result['panel_version'] ?? '')),
+        'load_1' => isset($load[0]) ? (string)$load[0] : '',
+        'load_5' => isset($load[1]) ? (string)$load[1] : '',
+        'load_15' => isset($load[2]) ? (string)$load[2] : '',
+        'disk_used_gb' => isset($result['disk_used_gb']) ? (float)$result['disk_used_gb'] : 0,
+        'disk_total_gb' => isset($result['disk_total_gb']) ? (float)$result['disk_total_gb'] : 0,
+        'disk_percent' => isset($result['disk_percent']) ? (float)$result['disk_percent'] : 0,
+    );
+}
+
+function boostoncp_RenderRemoteMetaData($params) {
+    $metaData = array();
+    if (isset($params['remoteData'])) {
+        $rd = $params['remoteData'];
+        if (is_object($rd) && isset($rd->metaData)) {
+            $metaData = (array)$rd->metaData;
+        } elseif (is_array($rd) && isset($rd['metaData'])) {
+            $metaData = (array)$rd['metaData'];
+        } elseif (is_array($rd) || is_object($rd)) {
+            $metaData = (array)$rd;
+        }
+    }
+
+    if (empty($metaData) || !empty($metaData['error']) || !array_key_exists('accounts', $metaData)) {
+        return '';
+    }
+
+    $accounts = (int)$metaData['accounts'];
+    $parts = array('<strong>Accounts:</strong> ' . $accounts);
+
+    if (isset($metaData['active_accounts']) || isset($metaData['suspended_accounts'])) {
+        $active = (int)($metaData['active_accounts'] ?? 0);
+        $suspended = (int)($metaData['suspended_accounts'] ?? 0);
+        $parts[] = '<span class="text-muted" style="font-size:11px;">Active: ' . $active . ' | Suspended: ' . $suspended . '</span>';
+    }
+
+    if (isset($metaData['load_1']) && $metaData['load_1'] !== '') {
+        $parts[] = '<span class="text-muted" style="font-size:11px;">Load: ' . htmlspecialchars((string)$metaData['load_1'], ENT_QUOTES, 'UTF-8') . '</span>';
+    }
+
+    if (!empty($metaData['panel_version'])) {
+        $parts[] = '<span class="text-muted" style="font-size:11px;">BoostonCP v' . htmlspecialchars((string)$metaData['panel_version'], ENT_QUOTES, 'UTF-8') . '</span>';
+    }
+
+    return implode('<br>', $parts);
 }
 
 function boostoncp_ListAccounts($params) {
     $result = boostoncp_call_api($params, 'list_users');
-    $accounts = array();
-    if (isset($result['status']) && $result['status'] === 'success' && is_array($result['accounts'])) {
-        foreach ($result['accounts'] as $acc) {
-            $accounts[] = array(
-                'username' => $acc['username'],
-                'domain' => $acc['domain'],
-                'email' => $acc['email'],
-                'status' => $acc['status'],
-                'created' => $acc['created'],
-            );
+    if (!is_array($result) || ($result['status'] ?? '') !== 'success' || !isset($result['accounts']) || !is_array($result['accounts'])) {
+        $err = is_array($result) && !empty($result['message'])
+            ? $result['message']
+            : 'Failed to retrieve account list from BoostonCP server.';
+        if (function_exists('logModuleCall')) {
+            logModuleCall('boostoncp', 'ListAccounts', $params, $result);
+        }
+        return array(
+            'success' => false,
+            'error' => $err,
+        );
+    }
+
+    $whmcsProducts = array();
+    try {
+        if (class_exists('\Illuminate\Database\Capsule\Manager')) {
+            $whmcsProducts = Capsule::table('tblproducts')
+                ->where('servertype', 'boostoncp')
+                ->get(array('id', 'name', 'configoption1'));
+            if (is_object($whmcsProducts) && method_exists($whmcsProducts, 'all')) {
+                $whmcsProducts = $whmcsProducts->all();
+            }
+        }
+    } catch (\Throwable $e) {
+        $whmcsProducts = array();
+    }
+
+    $defaultIp = trim((string)($result['server_ip'] ?? ''));
+    if ($defaultIp === '') {
+        $defaultIp = trim((string)($params['serverip'] ?? ''));
+    }
+    if ($defaultIp === '' && !empty($params['serverhostname'])) {
+        $resolved = @gethostbyname((string)$params['serverhostname']);
+        if ($resolved && $resolved !== $params['serverhostname']) {
+            $defaultIp = $resolved;
         }
     }
-    return $accounts;
+
+    $activeStatus = class_exists('\WHMCS\Service\Status') ? \WHMCS\Service\Status::ACTIVE : 'Active';
+    $suspendedStatus = class_exists('\WHMCS\Service\Status') ? \WHMCS\Service\Status::SUSPENDED : 'Suspended';
+
+    $accounts = array();
+    foreach ($result['accounts'] as $acc) {
+        if (!is_array($acc)) {
+            continue;
+        }
+        $username = trim((string)($acc['username'] ?? ''));
+        $domain = trim((string)($acc['domain'] ?? ''));
+        if ($username === '' && $domain === '') {
+            continue;
+        }
+
+        $email = trim((string)($acc['email'] ?? ''));
+        $primaryIp = trim((string)($acc['primaryip'] ?? ''));
+        if ($primaryIp === '') {
+            $primaryIp = $defaultIp;
+        }
+
+        $createdRaw = trim((string)($acc['created'] ?? ''));
+        $createdTs = $createdRaw !== '' ? @strtotime($createdRaw) : false;
+        $createdFormatted = $createdTs ? date('Y-m-d H:i:s', $createdTs) : date('Y-m-d H:i:s');
+
+        $isSuspended = (strtolower(trim((string)($acc['status'] ?? 'active'))) === 'suspended');
+
+        $accounts[] = array(
+            'email' => $email,
+            'username' => $username,
+            'domain' => $domain,
+            'uniqueIdentifier' => ($domain !== '' ? $domain : $username),
+            'product' => boostoncp_resolve_sync_product($acc, $whmcsProducts),
+            'primaryip' => $primaryIp,
+            'created' => $createdFormatted,
+            'status' => $isSuspended ? $suspendedStatus : $activeStatus,
+        );
+    }
+
+    return array(
+        'success' => true,
+        'accounts' => $accounts,
+    );
 }
 
 function boostoncp_AdminServicesTabFields($params) {
     $result = boostoncp_call_api($params, 'get_stats');
     $fields = array();
-    if (isset($result['status']) && $result['status'] === 'success') {
-        $fields['Server Statistics'] = '<b>Active Accounts:</b> ' . $result['active_accounts'] . '<br><b>Suspended:</b> ' . $result['suspended_accounts'];
+    if (is_array($result) && isset($result['status']) && $result['status'] === 'success') {
+        $statsHtml = '<b>Total Accounts:</b> ' . (int)($result['total_accounts'] ?? 0)
+            . ' &nbsp;|&nbsp; <b>Active:</b> ' . (int)($result['active_accounts'] ?? 0)
+            . ' &nbsp;|&nbsp; <b>Suspended:</b> ' . (int)($result['suspended_accounts'] ?? 0);
+        if (!empty($result['panel_version'])) {
+            $statsHtml .= '<br><b>Panel Version:</b> v' . htmlspecialchars((string)$result['panel_version'], ENT_QUOTES, 'UTF-8');
+        }
+        if (isset($result['disk_percent']) && (float)$result['disk_total_gb'] > 0) {
+            $statsHtml .= ' &nbsp;|&nbsp; <b>Server Disk:</b> ' . (float)$result['disk_used_gb'] . ' / ' . (float)$result['disk_total_gb'] . ' GB (' . (float)$result['disk_percent'] . '%)';
+        }
+        $fields['Server Statistics'] = $statsHtml;
     }
     return $fields;
 }

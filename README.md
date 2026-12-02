@@ -1,6 +1,6 @@
 # BoostonCP WHMCS Provisioning Module
 
-[![Version](https://img.shields.io/badge/version-1.6.8-blue.svg)](https://github.com/BoostonCP/whmcs-module/releases)
+[![Version](https://img.shields.io/badge/version-1.7.0-blue.svg)](https://github.com/BoostonCP/whmcs-module/releases)
 [![WHMCS Compatibility](https://img.shields.io/badge/whmcs-v8.x%20--%20v9.x-green.svg)](https://whmcs.com)
 [![License](https://img.shields.io/badge/license-GPL--3.0-orange.svg)](LICENSE)
 
@@ -26,7 +26,8 @@ An official provisioning module for **BoostonCP** that automates hosting account
 - **Single Sign-On (SSO):** One-click secure login buttons for both admins and clients directly into the BoostonCP dashboard.
 - **Multiple Client Area Themes:** Customize the WHMCS client portal with stunning dashboard layouts (Premium Blue, Interstellar Alien Neon, and Original).
 - **Resource Synchronization:** Sync and update disk, CPU, RAM, and bandwidth limits in real-time.
-- **Usage Statistics:** Auto-update account active/suspended metrics and server utilization stats in WHMCS.
+- **Server Account Sync & Client Assignment (`ListAccounts`):** Discover existing server accounts directly inside WHMCS **Server Sync Tool**, reconcile status/package/IP discrepancies, or import and assign them to WHMCS clients cleanly.
+- **Remote Server Usage Stats & Cron Sync:** Auto-update per-service disk/bandwidth usage (`UsageUpdate`) and live remote account/load/disk stats (`GetRemoteMetaData` / `RenderRemoteMetaData`) in WHMCS Admin.
 
 ---
 
